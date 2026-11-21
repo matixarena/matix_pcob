@@ -29,3 +29,6 @@ void main() {
 // player alive 
 // unilites on finals 
 
+// windows run done
+
+
