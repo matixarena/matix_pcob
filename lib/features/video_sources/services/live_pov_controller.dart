@@ -282,7 +282,7 @@ class LivePovController extends ChangeNotifier {
 
     final List<String> audioArguments = Platform.isWindows
     ? <String>['audio=true', 'audio_codec=raw']
-    : <String>[ /* the original macOS audio arguments */ ];
+    : <String>[ 'audio=true', 'audio_codec=raw'];
 
       final process = await Process.start(_adbPath!, <String>[
         '-s',
