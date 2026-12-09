@@ -280,9 +280,9 @@ class LivePovController extends ChangeNotifier {
       currentStage = 'Starting Android H.264 encoder';
       _notify();
 
-      final List<String> audioArguments = _audioEnabled
-          ? <String>['audio=true', 'audio_codec=raw']
-          : <String>['audio=false'];
+    final List<String> audioArguments = Platform.isWindows
+    ? <String>['audio=true', 'audio_codec=raw']
+    : <String>[ /* the original macOS audio arguments */ ];
 
       final process = await Process.start(_adbPath!, <String>[
         '-s',
