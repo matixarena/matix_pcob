@@ -9,20 +9,42 @@ class AndroidDeviceService {
   Future<String> _findAdb() async {
     if (_adbPath != null) return _adbPath!;
 
-    final home = Platform.environment['HOME'] ?? '';
+    final isWindows = Platform.isWindows;
+    final home = Platform.environment['HOME'] ??
+        Platform.environment['USERPROFILE'] ??
+        '';
+
+    final localAppData =
+        Platform.environment['LOCALAPPDATA'] ?? '';
+
+    final executable = isWindows ? 'adb.exe' : 'adb';
 
     final candidates = <String>[
-      '/opt/homebrew/bin/adb',
-      '/usr/local/bin/adb',
-      '$home/Library/Android/sdk/platform-tools/adb',
-      '/opt/local/bin/adb',
+      // Windows Android SDK locations.
+      if (isWindows) ...[
+        '$localAppData\\Android\\Sdk\\platform-tools\\adb.exe',
+        '$home\\AppData\\Local\\Android\\Sdk\\platform-tools\\adb.exe',
+        'C:\\Android\\Sdk\\platform-tools\\adb.exe',
+      ],
+
+      // macOS ADB locations.
+      if (!isWindows) ...[
+        '/opt/homebrew/bin/adb',
+        '/usr/local/bin/adb',
+        '$home/Library/Android/sdk/platform-tools/adb',
+        '/opt/local/bin/adb',
+      ],
     ];
 
     // Also check directories available through PATH.
     final path = Platform.environment['PATH'] ?? '';
-    for (final directory in path.split(':')) {
-      if (directory.isNotEmpty) {
-        candidates.add('$directory/adb');
+    final separator = isWindows ? ';' : ':';
+
+    for (final directory in path.split(separator)) {
+      if (directory.trim().isNotEmpty) {
+        candidates.add(
+          '${directory.trim()}${Platform.pathSeparator}$executable',
+        );
       }
     }
 

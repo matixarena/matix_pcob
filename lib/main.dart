@@ -20,7 +20,7 @@ void main() {
 // recommendation to put one device saperate for kill feed and map view
 
 /*OCR tasks */
-// which team in pov 
+// which team in pov 1 and pov 2KL;
 // rondo recall
 // zone srink timer
 // smash point 

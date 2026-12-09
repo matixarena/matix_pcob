@@ -1,4 +1,3 @@
-
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -12,6 +11,7 @@ class LivePovController extends ChangeNotifier {
   static const String serverVersion = '5.0.1';
   static const String remoteServerPath = '/data/local/tmp/scrcpy-server.jar';
   static const MethodChannel _videoChannel = MethodChannel('matix_pcob/video');
+  bool get _audioEnabled => Platform.isWindows;
 
   // Unique native session for each LivePovController.
   static int _nextSessionId = 0;
@@ -43,76 +43,125 @@ class LivePovController extends ChangeNotifier {
   String currentStage = 'Not started';
   String? errorMessage;
   bool mapDetectionEnabled = false;
-bool mapOpen = false;
+  bool mapOpen = false;
 
   void _notify() {
     if (!_disposed) notifyListeners();
   }
+
   Future<void> activateAudio() async {
-  await _videoChannel.invokeMethod<void>(
-    'setAudioSource',
-    {
+    await _videoChannel.invokeMethod<void>('setAudioSource', {
       'sessionId': _sessionId,
-    },
-  );
-}
-
-Future<void> deactivateAudio() async {
-  await _videoChannel.invokeMethod<void>(
-    'setAudioSource',
-    {
-      'sessionId': '',
-    },
-  );
-}
-Future<void> setMapDetectionEnabled(bool enabled) async {
-  mapDetectionEnabled = enabled;
-  debugPrint(
-  'MATIX MAP: Detection ${enabled ? "ENABLED" : "DISABLED"} for $sessionId',
-);
-
-  if (!enabled) {
-    mapOpen = false;
+    });
   }
 
-  if (textureId != null) {
-    try {
-      await _videoChannel.invokeMethod<void>(
-        'setMapDetectionEnabled',
-        {
+  Future<void> deactivateAudio() async {
+    await _videoChannel.invokeMethod<void>('setAudioSource', {'sessionId': ''});
+  }
+
+  Future<void> setMapDetectionEnabled(bool enabled) async {
+    mapDetectionEnabled = enabled;
+    debugPrint(
+      'MATIX MAP: Detection ${enabled ? "ENABLED" : "DISABLED"} for $sessionId',
+    );
+
+    if (!enabled) {
+      mapOpen = false;
+    }
+
+    if (textureId != null) {
+      try {
+        await _videoChannel.invokeMethod<void>('setMapDetectionEnabled', {
           'sessionId': _sessionId,
           'enabled': enabled,
-        },
-      );
-    } on PlatformException catch (error) {
-      debugPrint('MATIX MAP DETECTION ERROR: ${error.message}');
+        });
+      } on PlatformException catch (error) {
+        debugPrint('MATIX MAP DETECTION ERROR: ${error.message}');
+      }
     }
+
+    _notify();
   }
 
-  _notify();
-}
-
   Future<String> _findAdb() async {
+    final isWindows = Platform.isWindows;
+    final executable = isWindows ? 'adb.exe' : 'adb';
+
     final executableDirectory = File(Platform.resolvedExecutable).parent;
+
+    final home =
+        Platform.environment['USERPROFILE'] ??
+        Platform.environment['HOME'] ??
+        '';
+
+    final localAppData = Platform.environment['LOCALAPPDATA'] ?? '';
+
+    final androidSdk =
+        Platform.environment['ANDROID_SDK_ROOT'] ??
+        Platform.environment['ANDROID_HOME'] ??
+        '';
+
     final candidates = <String>[
-      '${executableDirectory.path}/../Resources/tools/adb',
+      // Explicit Matix ADB path.
       Platform.environment['MATIX_ADB_PATH'] ?? '',
-      '/opt/homebrew/bin/adb',
-      '/usr/local/bin/adb',
+
+      // Windows Android SDK locations.
+      if (isWindows) ...[
+        '$localAppData\\Android\\Sdk\\platform-tools\\adb.exe',
+        '$home\\AppData\\Local\\Android\\Sdk\\platform-tools\\adb.exe',
+        if (androidSdk.isNotEmpty) '$androidSdk\\platform-tools\\adb.exe',
+      ],
+
+      // macOS bundled and installed ADB locations.
+      if (!isWindows) ...[
+        '${executableDirectory.path}/../Resources/tools/adb',
+        '/opt/homebrew/bin/adb',
+        '/usr/local/bin/adb',
+        '$home/Library/Android/sdk/platform-tools/adb',
+        if (androidSdk.isNotEmpty) '$androidSdk/platform-tools/adb',
+      ],
     ];
 
-    for (final path in candidates) {
-      if (path.isNotEmpty && await File(path).exists()) return path;
+    // Search directories available through PATH.
+    final path = Platform.environment['PATH'] ?? '';
+    final separator = isWindows ? ';' : ':';
+
+    for (final directory in path.split(separator)) {
+      if (directory.trim().isNotEmpty) {
+        candidates.add(
+          '${directory.trim()}${Platform.pathSeparator}$executable',
+        );
+      }
     }
 
-    final which = await Process.run('/usr/bin/which', ['adb']);
-    if (which.exitCode == 0) {
-      final path = which.stdout.toString().trim();
-      if (path.isNotEmpty && await File(path).exists()) return path;
+    for (final candidate in candidates) {
+      if (candidate.isNotEmpty && await File(candidate).exists()) {
+        return candidate;
+      }
+    }
+
+    // Search using the correct command for each operating system.
+    try {
+      final lookup = await Process.run(
+        isWindows ? 'where.exe' : '/usr/bin/which',
+        ['adb'],
+      );
+
+      if (lookup.exitCode == 0) {
+        final paths = lookup.stdout.toString().trim().split(RegExp(r'\r?\n'));
+
+        for (final path in paths) {
+          if (path.isNotEmpty && await File(path).exists()) {
+            return path;
+          }
+        }
+      }
+    } catch (_) {
+      // Continue to the error below.
     }
 
     throw Exception(
-      'ADB executable not found. Bundle Android platform-tools with Matix PCOB.',
+      'ADB executable not found. Check your Android Platform Tools installation.',
     );
   }
 
@@ -203,12 +252,21 @@ Future<void> setMapDetectionEnabled(bool enabled) async {
       currentStage = 'Creating ADB video tunnel';
       _notify();
 
+      // Give every POV session its own scrcpy socket.
+      final int rawScid = DateTime.now().microsecondsSinceEpoch & 0x7fffffff;
+
+      final String scidHex = (rawScid == 0 ? 1 : rawScid)
+          .toRadixString(16)
+          .padLeft(8, '0');
+
+      debugPrint('MATIX SCRCPY: Session socket = scrcpy_$scidHex');
+
       final forwardOutput = await _runAdb([
         '-s',
         serial,
         'forward',
         'tcp:0',
-        'localabstract:scrcpy',
+        'localabstract:scrcpy_$scidHex',
       ]);
 
       final matches = RegExp(r'\d+').allMatches(forwardOutput).toList();
@@ -222,7 +280,11 @@ Future<void> setMapDetectionEnabled(bool enabled) async {
       currentStage = 'Starting Android H.264 encoder';
       _notify();
 
-      final process = await Process.start(_adbPath!, [
+      final List<String> audioArguments = _audioEnabled
+          ? <String>['audio=true', 'audio_codec=raw']
+          : <String>['audio=false'];
+
+      final process = await Process.start(_adbPath!, <String>[
         '-s',
         serial,
         'shell',
@@ -231,9 +293,9 @@ Future<void> setMapDetectionEnabled(bool enabled) async {
         '/',
         'com.genymobile.scrcpy.Server',
         serverVersion,
+        'scid=$scidHex',
         'tunnel_forward=true',
-        'audio=true',
-        'audio_codec=raw',
+        ...audioArguments,
         'control=false',
         'cleanup=true',
         'raw_stream=false',
@@ -246,9 +308,8 @@ Future<void> setMapDetectionEnabled(bool enabled) async {
         'max_size=3840',
         'max_fps=60',
       ]);
-
       _serverProcess = process;
-
+      debugPrint('MATIX SCRCPY: Server process started');
       process.stdout
           .transform(utf8.decoder)
           .transform(const LineSplitter())
@@ -285,14 +346,12 @@ Future<void> setMapDetectionEnabled(bool enabled) async {
       currentStage = 'Connecting native VideoToolbox receiver';
       _notify();
 
-      final id = await _videoChannel.invokeMethod<int>(
-        'startStream',
-        {
-          'sessionId': _sessionId,
-          'host': '127.0.0.1',
-          'port': _forwardPort,
-        },
-      );
+      final id = await _videoChannel.invokeMethod<int>('startStream', {
+        'sessionId': _sessionId,
+        'host': '127.0.0.1',
+        'port': _forwardPort,
+        'audio': _audioEnabled,
+      });
 
       if (id == null || id == 0) {
         throw Exception(
@@ -302,20 +361,17 @@ Future<void> setMapDetectionEnabled(bool enabled) async {
 
       textureId = id;
       if (mapDetectionEnabled) {
-  await setMapDetectionEnabled(true);
-}
+        await setMapDetectionEnabled(true);
+      }
 
       isStarting = false;
       currentStage = 'Waiting for first decoded frame';
 
       _metricsTimer?.cancel();
 
-      _metricsTimer = Timer.periodic(
-        const Duration(milliseconds: 500),
-        (_) {
-          unawaited(_refreshMetrics());
-        },
-      );
+      _metricsTimer = Timer.periodic(const Duration(milliseconds: 500), (_) {
+        unawaited(_refreshMetrics());
+      });
 
       await _refreshMetrics();
       _notify();
@@ -352,15 +408,13 @@ Future<void> setMapDetectionEnabled(bool enabled) async {
     if (_disposed || textureId == null) return;
 
     try {
-      final metrics =
-          await _videoChannel.invokeMapMethod<String, dynamic>(
+      final metrics = await _videoChannel.invokeMapMethod<String, dynamic>(
         'getMetrics',
-        {
-          'sessionId': _sessionId,
-        },
+        {'sessionId': _sessionId},
       );
 
       if (metrics == null || _disposed) return;
+      debugPrint('MATIX NATIVE METRICS: $metrics');
 
       isConnected = metrics['connected'] == true;
       mapOpen = metrics['mapOpen'] == true;
@@ -377,20 +431,16 @@ Future<void> setMapDetectionEnabled(bool enabled) async {
       bytesReceived =
           (metrics['bytesReceived'] as num?)?.toInt() ?? bytesReceived;
 
-      receivedFps =
-          (metrics['receivedFPS'] as num?)?.toDouble() ?? 0;
+      receivedFps = (metrics['receivedFPS'] as num?)?.toDouble() ?? 0;
 
-      decodedFps =
-          (metrics['decodedFPS'] as num?)?.toDouble() ?? 0;
+      decodedFps = (metrics['decodedFPS'] as num?)?.toDouble() ?? 0;
 
-      lastFrameAgeMs =
-          (metrics['lastFrameAgeMs'] as num?)?.toDouble() ?? -1;
+      lastFrameAgeMs = (metrics['lastFrameAgeMs'] as num?)?.toDouble() ?? -1;
 
       decoderName = metrics['decoder']?.toString() ?? 'VideoToolbox';
 
-      isLive = framesDecoded > 0 &&
-          lastFrameAgeMs >= 0 &&
-          lastFrameAgeMs < 1500;
+      isLive =
+          framesDecoded > 0 && lastFrameAgeMs >= 0 && lastFrameAgeMs < 1500;
 
       final nativeError = metrics['error']?.toString() ?? '';
 
@@ -423,19 +473,13 @@ Future<void> setMapDetectionEnabled(bool enabled) async {
     return const ui.Size(1080, 2400);
   }
 
-  ui.Offset? _mapPreviewPoint(
-    ui.Offset localPosition,
-    ui.Size viewport,
-  ) {
+  ui.Offset? _mapPreviewPoint(ui.Offset localPosition, ui.Size viewport) {
     final source = videoSize;
 
     if (viewport.width <= 0 || viewport.height <= 0) return null;
 
     final scale = math
-        .min(
-          viewport.width / source.width,
-          viewport.height / source.height,
-        )
+        .min(viewport.width / source.width, viewport.height / source.height)
         .toDouble();
 
     final renderedWidth = source.width * scale;
@@ -452,19 +496,12 @@ Future<void> setMapDetectionEnabled(bool enabled) async {
     }
 
     return ui.Offset(
-      ((localPosition.dx - left) / scale)
-          .clamp(0, source.width - 1)
-          .toDouble(),
-      ((localPosition.dy - top) / scale)
-          .clamp(0, source.height - 1)
-          .toDouble(),
+      ((localPosition.dx - left) / scale).clamp(0, source.width - 1).toDouble(),
+      ((localPosition.dy - top) / scale).clamp(0, source.height - 1).toDouble(),
     );
   }
 
-  Future<void> tapAtPreview(
-    ui.Offset localPosition,
-    ui.Size viewport,
-  ) async {
+  Future<void> tapAtPreview(ui.Offset localPosition, ui.Size viewport) async {
     final point = _mapPreviewPoint(localPosition, viewport);
 
     if (point == null) return;
@@ -497,15 +534,7 @@ Future<void> setMapDetectionEnabled(bool enabled) async {
 
     if (serial == null || !isLive) return;
 
-    await _runAdb([
-      '-s',
-      serial,
-      'shell',
-      'input',
-      'tap',
-      '$x',
-      '$y',
-    ]);
+    await _runAdb(['-s', serial, 'shell', 'input', 'tap', '$x', '$y']);
   }
 
   Future<void> sendSwipe(
@@ -543,12 +572,9 @@ Future<void> setMapDetectionEnabled(bool enabled) async {
 
     // Stop only this controller's native video session.
     try {
-      await _videoChannel.invokeMethod<void>(
-        'stopStream',
-        {
-          'sessionId': _sessionId,
-        },
-      );
+      await _videoChannel.invokeMethod<void>('stopStream', {
+        'sessionId': _sessionId,
+      });
     } catch (_) {
       // The native stream may not have been created yet.
     }
@@ -575,13 +601,7 @@ Future<void> setMapDetectionEnabled(bool enabled) async {
 
     if (serial != null && port != null && _adbPath != null) {
       try {
-        await _runAdb([
-          '-s',
-          serial,
-          'forward',
-          '--remove',
-          'tcp:$port',
-        ]);
+        await _runAdb(['-s', serial, 'forward', '--remove', 'tcp:$port']);
       } catch (error) {
         debugPrint('MATIX ADB FORWARD CLEANUP ERROR: $error');
       }
